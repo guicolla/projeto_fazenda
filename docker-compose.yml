@@ -1,0 +1,180 @@
+version: '3.8'
+
+networks:
+  spark-network:
+    driver: bridge
+
+services:
+  postgres-rural:
+    image: postgres:15-alpine
+    container_name: postgres-rural
+    environment:
+      POSTGRES_DB: rural_db
+      POSTGRES_USER: rural_user
+      POSTGRES_PASSWORD: rural_pass
+    volumes:
+      - ./postgres/init-db.sql:/docker-entrypoint-initdb.d/01-init.sql
+      - ./postgres/seed-data.sql:/docker-entrypoint-initdb.d/02-seed.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - spark-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rural_user -d rural_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  spark-master:
+    build:
+      context: ./spark
+      dockerfile: Dockerfile
+    container_name: spark-master
+    hostname: spark-master
+    environment:
+      - SPARK_MODE=master
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+    ports:
+      - "8080:8080"
+      - "7077:7077"
+    volumes:
+      - spark-app:/opt/spark-app
+      - data:/data
+      - spark-jars:/opt/bitnami/spark/jars
+    networks:
+      - spark-network
+    depends_on:
+      postgres-rural:
+        condition: service_healthy
+
+  spark-worker:
+    build:
+      context: ./spark
+      dockerfile: Dockerfile
+    container_name: spark-worker
+    environment:
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_WORKER_MEMORY=1G
+      - SPARK_WORKER_CORES=1
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
+      - SPARK_SSL_ENABLED=no
+    depends_on:
+      - spark-master
+    volumes:
+      - spark-app:/opt/spark-app
+      - data:/data
+      - spark-jars:/opt/bitnami/spark/jars
+    networks:
+      - spark-network
+
+  postgres-airflow:
+    image: postgres:15-alpine
+    container_name: postgres-airflow
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    networks:
+      - spark-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 5s
+      retries: 5
+
+  airflow-webserver:
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    container_name: airflow-webserver
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres-airflow/airflow
+      # Airflow will automatically generate a Fernet key if not provided.
+      - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=true
+      - AIRFLOW__CORE__LOAD_EXAMPLES=false
+      - AIRFLOW__WEBSERVER__EXPOSE_CONFIG=true
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - spark-app:/opt/spark-app:ro
+      - data:/data
+      - spark-jars:/opt/bitnami/spark/jars
+    ports:
+      - "8081:8080"
+    networks:
+      - spark-network
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+      spark-master:
+        condition: service_started
+    command: webserver
+
+  airflow-scheduler:
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    container_name: airflow-scheduler
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres-airflow/airflow
+      # Airflow will automatically generate a Fernet key if not provided.
+      - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=true
+      - AIRFLOW__CORE__LOAD_EXAMPLES=false
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - spark-app:/opt/spark-app:ro
+      - data:/data
+      - spark-jars:/opt/bitnami/spark/jars
+    networks:
+      - spark-network
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    command: scheduler
+
+  airflow-init:
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    container_name: airflow-init
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres-airflow/airflow
+      # Let Airflow generate a Fernet key automatically; leaving this variable unset triggers auto-generation.
+      - _AIRFLOW_DB_MIGRATE=true
+      - _AIRFLOW_WWW_USER_CREATE=true
+      - _AIRFLOW_WWW_USER_USERNAME=admin
+      - _AIRFLOW_WWW_USER_PASSWORD=admin
+      # Informações extras para criação automática do usuário administrador
+      # O Airflow utiliza essas variáveis quando _AIRFLOW_WWW_USER_CREATE=true
+      - _AIRFLOW_WWW_USER_FIRSTNAME=Admin
+      - _AIRFLOW_WWW_USER_LASTNAME=Admin
+      - _AIRFLOW_WWW_USER_EMAIL=admin@admin.com
+      - _AIRFLOW_WWW_USER_ROLE=Admin
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - data:/data
+    networks:
+      - spark-network
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+    # Use the custom initialization script included in the Airflow image to set up
+    # the database, user and connections.  This avoids complex inline
+    # commands and quoting issues within the docker-compose file.
+    entrypoint: /opt/airflow/init-airflow.sh
+    command: /opt/airflow/init-airflow.sh
+
+volumes:
+  data:
+  spark-app:
+  spark-jars:
